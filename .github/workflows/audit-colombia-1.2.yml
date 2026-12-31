@@ -49,12 +49,33 @@ jobs:
               rows=c.execute('SELECT id,source_id,name_de,name_en,kcal_100,protein_100,carbs_100,fat_100,fiber_100,sugar_100,serving_size,source_url FROM foods WHERE lower(name_de) LIKE ? ORDER BY length(name_de) LIMIT 12',('%'+term.lower()+'%',)).fetchall()
               print('CO_MATCH '+term+' '+json.dumps(rows,ensure_ascii=False),flush=True)
           PY
-      - name: Locate official TCAC reference rows if public PDF is available
-        continue-on-error: true
+      - name: Locate factual nutrition rows from the official TCAC PDF
         run: |
-          if curl -fL --max-time 60 --retry 1 -o /tmp/tcac.pdf https://www.icbf.gov.co/system/files/tcac_web.pdf && file /tmp/tcac.pdf | grep -q 'PDF'; then
-            pdftotext -layout /tmp/tcac.pdf /tmp/tcac.txt
-            grep -i -E '^ *[A-Z][0-9]{3,4}.*(arepa|pandebono|pan de bono|buñuelo|empanada|lulo|panela|patacón|arroz con coco|chicharrón|queso campesino|aguapanela|arroz con leche)' /tmp/tcac.txt | head -70
-          else
-            echo 'Official TCAC PDF was not retrievable; do not infer missing values.'
-          fi
+          curl -fL --max-time 60 --retry 1 -o /tmp/tcac.pdf https://www.icbf.gov.co/system/files/tcac_web.pdf
+          python -m pip install 'pymupdf>=1.25,<2'
+          python - <<'PY'
+          import pymupdf,re,json,unicodedata
+          f=pymupdf.open('/tmp/tcac.pdf')
+          norm=lambda s: ''.join(c for c in unicodedata.normalize('NFD',s.lower()) if unicodedata.category(c)!='Mn')
+          terms=['arepa','pan de bono','pandebono','bunuel','empanada','lulo','panela','patacon','arroz con coco','chicharron','queso campesino','agua panela','aguapanela','arroz con leche','platano','huevo revuelto','pollo','bistec','carne asada','carne de res','pescado frito','costilla','yuca','cafe','chocolate','jugo de naranja','ensalada','frijol','lenteja','aguacate','pan blanco','pan de trigo','mazorca','maiz tierno','mango','papaya','pina','banano','maracuya','guayaba','papa','arroz blanco']
+          for i,p in enumerate(f):
+              tx=p.get_text(sort=True)
+              if not any(t in norm(tx) for t in terms):continue
+              # Align words by physical vertical position to recover numeric cells from PDF columns.
+              words=p.get_text('words');groups=[]
+              for w in sorted(words,key=lambda x:(round(x[1],1),x[0])):
+                  # Lines in the main tables have food code in left column. Preserve all cells on that baseline.
+                  if groups and abs(w[1]-groups[-1][0])<2.1:groups[-1][1].append(w)
+                  else:groups.append([w[1],[w]])
+              lines=[' '.join(w[4] for w in sorted(ws,key=lambda x:x[0])) for _,ws in groups]
+              matches=[]
+              for y,l in enumerate(lines):
+                  low=norm(l)
+                  if any(t in low for t in terms) and re.search(r'\b[A-Z][0-9]{3}\b',l):
+                      matches.append((y,l))
+              if matches:
+                  headers=[(j,l) for j,l in enumerate(lines[:18]) if re.search(r'energia|proteina|lipido|carbohidrato|codigo|fibra',norm(l))]
+                  print('TCAC_PAGE',i+1,'HEADER',headers)
+                  for j,l in matches:
+                      print('TCAC_MATCH',i+1,j,l)
+          PY
