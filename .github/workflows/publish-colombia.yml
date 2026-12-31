@@ -44,7 +44,16 @@ jobs:
           p=Path('builder/translate_country_he.py')
           s=p.read_text()
           assert s.count('LANG={')==1
-          p.write_text(s.replace('LANG={','LANG={"CO":"es",'))
+          s=s.replace('LANG={','LANG={"CO":"es",')
+          s=s.replace('55c2e61bbf05dfb8d7abccdc3fae6fc8512fd636','1fa802356610a66e78d152c9f4a16206f88315e5')
+          s=s.replace('from_pretrained(HEBREW_FALLBACK, revision=HEBREW_FALLBACK_REVISION)\n tokenizer','from_pretrained(HEBREW_FALLBACK, revision=HEBREW_FALLBACK_REVISION, use_safetensors=True)\n tokenizer')
+          assert 'use_safetensors=True' in s
+          start=s.index('   english={}')
+          end=s.index('   changes=0',start)
+          s=s[:start]+"   by_language={}\n   for id,local,en,he,search,brand in rows:\n    if he and HE.search(he):continue\n    if en and str(en).strip():\n     language,name=\"en\",str(en).strip()\n    else:\n     language,name=\"es\",str(local or \"\").strip()\n    if name:by_language.setdefault(language,{})[id]=name\n   print(\"DIRECT_TRANSLATION_COUNTS\",{k:len(v) for k,v in by_language.items()},flush=True)\n   labels_by_id=direct_hebrew(by_language)\n   fallback=by_language\n"+s[end:]
+          s=s.replace('"Helsinki-NLP models (Apache-2.0)" +\n      ("; facebook/m2m100_418M (MIT) for missing labels" if fallback else "")','"facebook/m2m100_418M (MIT), pinned SafeTensors"')
+          s=s.replace('max_new_tokens=100','max_new_tokens=48')
+          p.write_text(s)
           PY
           python -m pip install -r builder/requirements.txt
           python -m py_compile builder/build_country_market_packs.py builder/translate_country_he.py builder/export_off_snapshot.py
@@ -116,7 +125,7 @@ jobs:
           cp original/ATTRIBUTION.md original/qa-report.json source/SOURCE-URL.txt source/SOURCE-SHA256SUMS dist/
           cat > dist/TRANSLATION_NOTICE_HE.txt <<'EOF'
           חבילת קולומביה 1.0: מוצרי שוק ממקור Open Food Facts בלבד. השמות בעברית תורגמו במכונה, עם כינויים מקומיים שנבחרו ידנית. יש לבדוק את התווית המקורית. נתוני תזונה ל-100 גרם/מ״ל הועתקו מהמקור ללא שינוי; החבילה אינה כוללת בהכרח את כל תבשילי המסעדות או המאכלים המסורתיים. לא בוצעה בדיקה במכשיר iPhone פיזי.
-          Open Food Facts ODbL 1.0; translation models Helsinki-NLP Apache 2.0 / M2M100 MIT.
+          Open Food Facts ODbL 1.0; translation model M2M100 MIT (pinned SafeTensors).
           EOF
           (cd dist && sha256sum Colombia-OpenFoodFacts.dthpack pack-index.json ATTRIBUTION.md qa-report.json hebrew-translation-report.json TRANSLATION_NOTICE_HE.txt SOURCE-URL.txt SOURCE-SHA256SUMS > SHA256SUMS)
           (cd dist && sha256sum --check --strict SHA256SUMS)
