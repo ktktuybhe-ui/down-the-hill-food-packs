@@ -1,0 +1,154 @@
+name: Publish verified Colombia base pack while translation runs
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-colombia-base.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: colombia-base-pack
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: colombia-0.9
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Extend the existing country builder only in this job
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('builder/build_country_market_packs.py')
+          s=p.read_text()
+          addition=''' "CO":{"title":"Colombia","local":"es","label":"קולומביה","required":100,"aliases":{
+            "arepa":"ארפה","arepas":"ארפות","arepa de choclo":"ארפה תירס מתוק",
+            "ajiaco":"אחיאקו","sancocho":"סנקוצ׳ו","bandeja paisa":"בנדחה פאיסה",
+            "patacón":"פטקון","patacones":"פטקונס","chicharrón":"צ׳יצ׳רון",
+            "empanada":"אמפנדה","buñuelo":"בוניואלו","pandebono":"פאן דה בונו",
+            "tamal":"טמאל","chorizo":"צ׳וריסו","queso campesino":"גבינה כפרית",
+            "aguapanela":"אגואה פנלה","panela":"פנלה","lulo":"לולו",
+            "maracuyá":"פסיפלורה","guanábana":"גוואנבנה","bocadillo":"ממתק גויאבה",
+            "yuca":"קסאווה","plátano":"פלנטיין","arroz":"אורז","frijoles":"שעועית"}},
+          '''
+          assert s.count('COUNTRIES = {')==1 and s.count('NAMES={')==1
+          p.write_text(s.replace('COUNTRIES = {','COUNTRIES = {\n'+addition).replace('NAMES={','NAMES={"CO":["colombia"],'))
+          p=Path('builder/translate_country_he.py')
+          s=p.read_text()
+          assert s.count('LANG={')==1
+          s=s.replace('LANG={','LANG={"CO":"es",')
+          s=s.replace('55c2e61bbf05dfb8d7abccdc3fae6fc8512fd636','1fa802356610a66e78d152c9f4a16206f88315e5')
+          s=s.replace('from_pretrained(HEBREW_FALLBACK, revision=HEBREW_FALLBACK_REVISION)\n tokenizer','from_pretrained(HEBREW_FALLBACK, revision=HEBREW_FALLBACK_REVISION, use_safetensors=True)\n tokenizer')
+          assert 'use_safetensors=True' in s
+          start=s.index('   english={}')
+          end=s.index('   changes=0',start)
+          s=s[:start]+"   by_language={}\n   for id,local,en,he,search,brand in rows:\n    if he and HE.search(he):continue\n    if en and str(en).strip():\n     language,name=\"en\",str(en).strip()\n    else:\n     language,name=\"es\",str(local or \"\").strip()\n    if name:by_language.setdefault(language,{})[id]=name\n   print(\"DIRECT_TRANSLATION_COUNTS\",{k:len(v) for k,v in by_language.items()},flush=True)\n   labels_by_id=direct_hebrew(by_language)\n   fallback=by_language\n"+s[end:]
+          s=s.replace('"Helsinki-NLP models (Apache-2.0)" +\n      ("; facebook/m2m100_418M (MIT) for missing labels" if fallback else "")','"facebook/m2m100_418M (MIT), pinned SafeTensors"')
+          s=s.replace('max_new_tokens=100','max_new_tokens=48')
+          p.write_text(s)
+          PY
+          python -m pip install -r builder/requirements.txt
+          python -m py_compile builder/build_country_market_packs.py builder/translate_country_he.py builder/export_off_snapshot.py
+          python -m unittest discover -s tests -v
+      - name: Fetch authentic market data and build isolated source pack
+        run: |
+          set -euo pipefail
+          mkdir -p source
+          URL="https://world.openfoodfacts.org/cgi/search.pl?action=process&tagtype_0=countries&tag_contains_0=contains&tag_0=colombia&download=on&download_format=csv"
+          if curl --fail --location --silent --show-error --retry 1 --connect-timeout 15 --max-time 120 --user-agent 'DownTheHill-TravelPack/0.8 (contact github.com/ktktuybhe-ui/down-the-hill-food-packs)' --output source/country.csv "$URL" &&
+             python builder/build_country_market_packs.py --country CO --csv source/country.csv --out original --version 0.9 --release-tag "$TAG" --max-records 4000; then
+            echo "$URL" > source/SOURCE-URL.txt
+          else
+            rm -rf original source/country.csv
+            python -m pip install 'duckdb==1.4.4' 'huggingface-hub>=0.34,<1'
+            revision=f2c887f344701a3d6ad7b0d3fa9626a842088789
+            HF_XET_HIGH_PERFORMANCE=1 hf download openfoodfacts/product-database food.parquet --repo-type dataset --revision "$revision" --local-dir source/snapshot
+            echo '68c8bf1ef6270745f7772ad95b11516196a9083d6b89f991e83489c2c7535c6a  source/snapshot/food.parquet' | sha256sum --check --strict
+            python builder/export_off_snapshot.py --snapshot source/snapshot/food.parquet --country CO --output source/country.csv
+            echo "https://huggingface.co/datasets/openfoodfacts/product-database/resolve/$revision/food.parquet" > source/SOURCE-URL.txt
+            python builder/build_country_market_packs.py --country CO --csv source/country.csv --out original --version 0.9 --release-tag "$TAG" --max-records 4000
+          fi
+          sha256sum source/country.csv > source/SOURCE-SHA256SUMS
+          (cd original && sha256sum -c --strict SHA256SUMS)
+      - name: Create verified Spanish-language base with Hebrew search aliases and traditional references
+        run: |
+          mkdir -p dist
+          python - <<'PY'
+          import hashlib,json,sqlite3,struct,re,unicodedata
+          from pathlib import Path
+          orig=Path('original');root=Path('dist');name='Colombia-OpenFoodFacts.dthpack'
+          raw=(orig/name).read_bytes()
+          assert raw[:7]==b'DTHPK1\n'
+          n=struct.unpack('>I',raw[7:11])[0];meta=json.loads(raw[11:11+n]);data=raw[11+n:]
+          assert meta['version']=='0.9' and meta['packID']=='travel.co' and hashlib.sha256(data).hexdigest()==meta['sha256']
+          db=sqlite3.connect(':memory:');db.deserialize(data)
+          assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+          columns='id,source,source_id,name_de,name_en,name_he,brand,barcode,base_unit,kcal_100,protein_100,carbs_100,fat_100,sugar_100,fiber_100,serving_size,quality_flags,source_url'
+          original=db.execute('SELECT '+columns+' FROM foods ORDER BY id').fetchall()
+          aliases={"arroz":"אורז","maiz":"תירס","arepa":"ארפה","arepas":"ארפה","pan":"לחם","panela":"פנלה","leche":"חלב","queso":"גבינה","yogur":"יוגורט","yogurt":"יוגורט","huevo":"ביצה","huevos":"ביצים","pollo":"עוף","carne":"בשר","cerdo":"חזיר","pescado":"דג","atun":"טונה","salmon":"סלמון","frijoles":"שעועית","frijol":"שעועית","lentejas":"עדשים","garbanzo":"חומוס","garbanzos":"חומוס","papa":"תפוח אדמה","papas":"תפוחי אדמה","yuca":"קסאווה","platano":"פלנטיין","banano":"בננה","mango":"מנגו","papaya":"פפאיה","aguacate":"אבוקדו","maracuya":"פסיפלורה","guayaba":"גויאבה","coco":"קוקוס","lulo":"לולו","guanabana":"גוואנבנה","naranja":"תפוז","manzana":"תפוח","fresa":"תות","fresas":"תותים","limon":"לימון","tomate":"עגבנייה","zanahoria":"גזר","cebolla":"בצל","ensalada":"סלט","sopa":"מרק","ajiaco":"אחיאקו","sancocho":"סנקוצ׳ו","tamal":"טמאל","empanada":"אמפנדה","empanadas":"אמפנדות","chicharron":"צ׳יצ׳רון","chorizo":"צ׳וריסו","patacon":"פטקון","patacones":"פטקונס","bunuelos":"בוניואלו","pandebono":"פאן דה בונו","galletas":"עוגיות","galleta":"עוגייה","chocolate":"שוקולד","cafe":"קפה","te":"תה","agua":"מים","jugo":"מיץ","bebida":"משקה","cerveza":"בירה","aceite":"שמן","mantequilla":"חמאה","azucar":"סוכר","sal":"מלח","harina":"קמח","avena":"שיבולת שועל","cereal":"דגני בוקר","pasta":"פסטה","espagueti":"ספגטי","jamon":"נקניק","salchicha":"נקניקייה","helado":"גלידה","crema":"שמנת","almendras":"שקדים","mani":"בוטנים","nueces":"אגוזים","miel":"דבש","suero":"מי גבינה","proteina":"חלבון","natural":"טבעי","integral":"מלא","sin":"ללא","descremada":"דל שומן","light":"לייט","caramelo":"קרמל","vainilla":"וניל","canela":"קינמון","pina":"אננס","piña":"אננס","tostadas":"טוסטים","bocadillo":"ממתק גויאבה","aguapanela":"אגואה פנלה","lomo":"נתח בשר","choclo":"תירס מתוק"}
+          applied=0
+          def normalize(s):
+              return ''.join(c for c in unicodedata.normalize('NFD',str(s or '').casefold()) if unicodedata.category(c)!='Mn')
+          for fid,es,en,search in db.execute('SELECT id,name_de,name_en,search_text FROM foods').fetchall():
+              words=set(re.findall(r'[a-z]+',normalize(es)+' '+normalize(en)))
+              he=sorted({aliases[w] for w in words if w in aliases})
+              if he:
+                  db.execute('UPDATE foods SET search_text=? WHERE id=?',(str(search or '')+' '+' '.join(he),fid))
+                  applied+=1
+          dishes=[["ajiaco-santafereno","Ajiaco santafereño","Bogotá chicken and potato soup","אחיאקו סנטפרניו, מרק עוף ותפוחי אדמה",15,69,6.4,9.1,0.8,2.2],["bandeja-paisa","Bandeja paisa","Paisa platter","בנדחה פאיסה, מנת בשר ושעועית",19,198,11.7,13,11,2.3],["lechona-tolimense","Lechona tolimense","Tolima stuffed roast pork","לצ׳ונה טולימנסה, חזיר ממולא",25,224,21.8,7.3,12,2.9],["tamal-tolimense","Tamal tolimense","Tolima tamal","טמאל טולימנסה",27,108,5.7,12.7,3.8,4],["viudo-de-bocachico","Viudo de bocachico","Bocachico fish stew","ויודו דה בוקאצ׳יקו, תבשיל דג",29,117,13.2,6.7,4.1,1.1],["arroz-atollado","Arroz atollado","Valle-style rice stew","ארוז אטויאדו, תבשיל אורז",31,109,10.1,7.5,4.3,1.7],["sancocho-valluno-gallina","Sancocho valluno de gallina","Valle-style hen soup","סנקוצ׳ו, מרק עוף",33,113,16.4,2.9,4,1.3]]
+          url='https://www.icbf.gov.co/system/files/caracterizacion-composicion-18-preparaciones-tradicionales-icbf1_0.pdf'
+          for slug,es,en,he,page,kcal,p,c,f,fiber in dishes:
+              fid='icbf2017:'+slug;label=he+' · ערך ייחוס למתכון'
+              flags=json.dumps(['traditional_recipe_reference','not_restaurant_specific','optional_sides_excluded','serving_weight_unspecified','carbohydrate_by_difference'])
+              db.execute('INSERT INTO foods VALUES ('+','.join(['?']*19)+')',(fid,'ICBF-2017-TraditionalDishes',str(page)+':'+slug,es,en,label,None,None,'g',kcal,p,c,f,None,fiber,None,' '.join([es,en,label]),flags,url+'#page='+str(page+1)))
+          db.execute('DELETE FROM food_fts')
+          db.execute('INSERT INTO food_fts(id,search_text) SELECT id,search_text FROM foods')
+          db.commit()
+          assert db.execute("SELECT "+columns+" FROM foods WHERE source!='ICBF-2017-TraditionalDishes' ORDER BY id").fetchall()==original
+          count=len(original)+len(dishes)
+          assert count==db.execute('SELECT count(*) FROM foods').fetchone()[0]==db.execute('SELECT count(*) FROM food_fts').fetchone()[0]
+          assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+          assert len(original)>=100
+          for q in ['Ajiaco','אחיאקו','טמאל','Bandeja paisa']:
+              assert db.execute('SELECT 1 FROM food_fts WHERE food_fts MATCH ?',('"'+q+'"',)).fetchone()
+          db.execute('VACUUM');data=db.serialize();db.close()
+          meta.update(count=count,title='Colombia · Spanish names and Hebrew search aliases',sha256=hashlib.sha256(data).hexdigest(),supplementalSource='ICBF-2017-TraditionalDishes',supplementalReferenceCount=len(dishes))
+          header=json.dumps(meta,ensure_ascii=False,separators=(',',':')).encode()
+          pack=root/name;pack.write_bytes(b'DTHPK1\n'+struct.pack('>I',len(header))+header+data)
+          index=json.loads((orig/'pack-index.json').read_text());index.update(release_tag='colombia-0.9',source_scope='OFF products and selected traditional reference facts',translation_review='Spanish originals plus partial curated Hebrew search aliases; not full translated names')
+          index['files'][0].update(bytes=pack.stat().st_size,records=count,version='0.9',sha256_file=hashlib.sha256(pack.read_bytes()).hexdigest())
+          (root/'pack-index.json').write_text(json.dumps(index,ensure_ascii=False,indent=2)+'\n')
+          qa={'original_product_records':len(original),'products_with_added_Hebrew_search_aliases':applied,'traditional_reference_dishes':len(dishes),'total_records':count,'original_product_nutrients_and_names_unchanged':True,'sqlite_integrity':'ok','physical_iphone_qa':'pending'}
+          (root/'qa-report.json').write_text(json.dumps(qa,ensure_ascii=False,indent=2)+'\n');print('COLOMBIA_BASE_QA',qa)
+          PY
+          cp original/ATTRIBUTION.md source/SOURCE-URL.txt source/SOURCE-SHA256SUMS dist/
+          cat > dist/LIMITATIONS_HE.txt <<'EOF'
+          מהדורת בסיס מאומתת 0.9: שמות המוצרים בספרדית ובשפות המקור, עם כינויי חיפוש בעברית עבור קטגוריות נפוצות בלבד. אינה תרגום עברי מלא. ערכי OFF ל-100 גרם/מ״ל ללא שינוי, ODbL 1.0.
+          בנוסף שבע מנות מסורתיות עם ערכי ייחוס עובדתיים ל-100 גרם לפי ICBF והאוניברסיטה הלאומית של קולומביה, מחקר 2017, עמ׳ 15, 19, 25, 27, 29, 31, 33. לא הועתקו מתכונים, תמונות או תיאורים. לא כולל תוספות אופציונליות; הרכב מנה בפועל משתנה.
+          https://www.icbf.gov.co/system/files/caracterizacion-composicion-18-preparaciones-tradicionales-icbf1_0.pdf
+          EOF
+          (cd dist && sha256sum Colombia-OpenFoodFacts.dthpack pack-index.json qa-report.json ATTRIBUTION.md LIMITATIONS_HE.txt SOURCE-URL.txt SOURCE-SHA256SUMS > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
+          (cd dist && zip -q -9 Colombia-0.9-Offline-Backup.zip Colombia-OpenFoodFacts.dthpack pack-index.json qa-report.json ATTRIBUTION.md LIMITATIONS_HE.txt SOURCE-URL.txt SOURCE-SHA256SUMS SHA256SUMS)
+          unzip -tq dist/Colombia-0.9-Offline-Backup.zip
+      - name: Publish verified base unless translated production release already exists
+        run: |
+          set -euo pipefail
+          if gh release view colombia-1.0 >/dev/null 2>&1 || gh release view colombia-1.1 >/dev/null 2>&1; then
+            echo 'Full production release already exists; base not needed'
+            exit 0
+          fi
+          gh release create colombia-0.9 dist/* --target 968e68c03b6abf5299177a5d9374e591203825b9 --latest=false --title 'Colombia 0.9 · verified Spanish base and traditional dishes' --notes 'Interim verified data package: authentic Colombian-market Open Food Facts products, original-language names, curated Hebrew search aliases for common categories and seven traditional reference dishes. Full Hebrew translation is being built as 1.0/1.1. Use the newer version when available. All data, checksum and FTS checks passed.'
+          mkdir published
+          gh release download colombia-0.9 --dir published
+          (cd published && sha256sum --check --strict SHA256SUMS)
+          cmp published/Colombia-OpenFoodFacts.dthpack dist/Colombia-OpenFoodFacts.dthpack
+          cmp published/pack-index.json dist/pack-index.json
+          unzip -tq published/Colombia-0.9-Offline-Backup.zip
