@@ -1,0 +1,140 @@
+name: Build, verify and publish Colombia food pack
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-colombia.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: colombia-food-pack
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: colombia-1.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Extend the existing country builder only in this job
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('builder/build_country_market_packs.py')
+          s=p.read_text()
+          addition=''' "CO":{"title":"Colombia","local":"es","label":"קולומביה","required":100,"aliases":{
+            "arepa":"ארפה","arepas":"ארפות","arepa de choclo":"ארפה תירס מתוק",
+            "ajiaco":"אחיאקו","sancocho":"סנקוצ׳ו","bandeja paisa":"בנדחה פאיסה",
+            "patacón":"פטקון","patacones":"פטקונס","chicharrón":"צ׳יצ׳רון",
+            "empanada":"אמפנדה","buñuelo":"בוניואלו","pandebono":"פאן דה בונו",
+            "tamal":"טמאל","chorizo":"צ׳וריסו","queso campesino":"גבינה כפרית",
+            "aguapanela":"אגואה פנלה","panela":"פנלה","lulo":"לולו",
+            "maracuyá":"פסיפלורה","guanábana":"גוואנבנה","bocadillo":"ממתק גויאבה",
+            "yuca":"קסאווה","plátano":"פלנטיין","arroz":"אורז","frijoles":"שעועית"}},
+          '''
+          assert s.count('COUNTRIES = {')==1 and s.count('NAMES={')==1
+          p.write_text(s.replace('COUNTRIES = {','COUNTRIES = {\n'+addition).replace('NAMES={','NAMES={"CO":["colombia"],'))
+          p=Path('builder/translate_country_he.py')
+          s=p.read_text()
+          assert s.count('LANG={')==1
+          p.write_text(s.replace('LANG={','LANG={"CO":"es",'))
+          PY
+          python -m pip install -r builder/requirements.txt
+          python -m py_compile builder/build_country_market_packs.py builder/translate_country_he.py builder/export_off_snapshot.py
+          python -m unittest discover -s tests -v
+      - name: Fetch authentic market data and build isolated source pack
+        run: |
+          set -euo pipefail
+          mkdir -p source
+          URL="https://world.openfoodfacts.org/cgi/search.pl?action=process&tagtype_0=countries&tag_contains_0=contains&tag_0=colombia&download=on&download_format=csv"
+          if curl --fail --location --silent --show-error --retry 1 --connect-timeout 15 --max-time 120 --user-agent 'DownTheHill-TravelPack/0.8 (contact github.com/ktktuybhe-ui/down-the-hill-food-packs)' --output source/country.csv "$URL" &&
+             python builder/build_country_market_packs.py --country CO --csv source/country.csv --out original --version 1.0 --release-tag "$TAG" --max-records 4000; then
+            echo "$URL" > source/SOURCE-URL.txt
+          else
+            rm -rf original source/country.csv
+            python -m pip install 'duckdb==1.4.4' 'huggingface-hub>=0.34,<1'
+            revision=f2c887f344701a3d6ad7b0d3fa9626a842088789
+            HF_XET_HIGH_PERFORMANCE=1 hf download openfoodfacts/product-database food.parquet --repo-type dataset --revision "$revision" --local-dir source/snapshot
+            echo '68c8bf1ef6270745f7772ad95b11516196a9083d6b89f991e83489c2c7535c6a  source/snapshot/food.parquet' | sha256sum --check --strict
+            python builder/export_off_snapshot.py --snapshot source/snapshot/food.parquet --country CO --output source/country.csv
+            echo "https://huggingface.co/datasets/openfoodfacts/product-database/resolve/$revision/food.parquet" > source/SOURCE-URL.txt
+            python builder/build_country_market_packs.py --country CO --csv source/country.csv --out original --version 1.0 --release-tag "$TAG" --max-records 4000
+          fi
+          sha256sum source/country.csv > source/SOURCE-SHA256SUMS
+          (cd original && sha256sum -c --strict SHA256SUMS)
+      - name: Install offline Hebrew translation dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6,<3'
+          python -m pip install 'transformers>=4.44,<5' 'sentencepiece>=0.2' 'sacremoses>=0.1'
+      - name: Translate product names without modifying nutrition
+        run: |
+          python -u builder/translate_country_he.py --source original/Colombia-OpenFoodFacts.dthpack --out dist --version 1.0 --min-coverage .90
+      - name: Validate SQLite, FTS, source preservation and package release assets
+        run: |
+          python - <<'PY'
+          import json,hashlib,sqlite3,struct
+          from pathlib import Path
+          def unpack(p):
+              b=p.read_bytes()
+              assert b[:7]==b'DTHPK1\n'
+              n=struct.unpack('>I',b[7:11])[0]
+              m=json.loads(b[11:11+n]);d=b[11+n:]
+              assert hashlib.sha256(d).hexdigest()==m['sha256']
+              db=sqlite3.connect(':memory:');db.deserialize(d)
+              assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+              assert db.execute('SELECT count(*) FROM foods').fetchone()[0]==m['count']
+              assert db.execute('SELECT count(*) FROM food_fts').fetchone()[0]==m['count']
+              return m,db
+          name='Colombia-OpenFoodFacts.dthpack'
+          root=Path('dist')
+          old,old_db=unpack(Path('original')/name)
+          new,db=unpack(root/name)
+          assert old['count']==new['count']>=100
+          assert new['region']=='CO' and new['packID']=='travel.co' and new['source']=='OpenFoodFacts'
+          assert new['version']=='1.0' and new['schema']==1
+          columns='id,source,source_id,name_de,name_en,brand,barcode,base_unit,kcal_100,protein_100,carbs_100,fat_100,sugar_100,fiber_100,serving_size,quality_flags,source_url'
+          assert old_db.execute('SELECT '+columns+' FROM foods ORDER BY id').fetchall()==db.execute('SELECT '+columns+' FROM foods ORDER BY id').fetchall()
+          assert not db.execute("SELECT count(*) FROM foods WHERE kcal_100 IS NULL OR protein_100 IS NULL OR fat_100 IS NULL OR carbs_100 IS NULL OR base_unit NOT IN ('g','ml')").fetchone()[0]
+          he=db.execute("SELECT id,name_he FROM foods WHERE name_he GLOB '*[א-ת]*'").fetchall()
+          assert len(he)/new['count']>=.90
+          for id,label in he:
+              q='"'+label.replace('"','""')+'"'
+              assert db.execute('SELECT 1 FROM food_fts WHERE food_fts MATCH ? AND id=?',(q,id)).fetchone(),id
+          index=json.loads(Path('original/pack-index.json').read_text())
+          index.update(release_tag='colombia-1.0',status='verified',translation_review='machine-Hebrew-not-fully-human-reviewed')
+          index['files'][0].update(bytes=(root/name).stat().st_size,sha256_file=hashlib.sha256((root/name).read_bytes()).hexdigest(),version='1.0')
+          (root/'pack-index.json').write_text(json.dumps(index,ensure_ascii=False,indent=2)+'\n')
+          print('COLOMBIA_QA_PASSED',new['count'],len(he),len(he)/new['count'])
+          PY
+          cp original/ATTRIBUTION.md original/qa-report.json source/SOURCE-URL.txt source/SOURCE-SHA256SUMS dist/
+          cat > dist/TRANSLATION_NOTICE_HE.txt <<'EOF'
+          חבילת קולומביה 1.0: מוצרי שוק ממקור Open Food Facts בלבד. השמות בעברית תורגמו במכונה, עם כינויים מקומיים שנבחרו ידנית. יש לבדוק את התווית המקורית. נתוני תזונה ל-100 גרם/מ״ל הועתקו מהמקור ללא שינוי; החבילה אינה כוללת בהכרח את כל תבשילי המסעדות או המאכלים המסורתיים. לא בוצעה בדיקה במכשיר iPhone פיזי.
+          Open Food Facts ODbL 1.0; translation models Helsinki-NLP Apache 2.0 / M2M100 MIT.
+          EOF
+          (cd dist && sha256sum Colombia-OpenFoodFacts.dthpack pack-index.json ATTRIBUTION.md qa-report.json hebrew-translation-report.json TRANSLATION_NOTICE_HE.txt SOURCE-URL.txt SOURCE-SHA256SUMS > SHA256SUMS)
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+          (cd dist && zip -q -9 Colombia-1.0-Offline-Backup.zip Colombia-OpenFoodFacts.dthpack pack-index.json ATTRIBUTION.md qa-report.json hebrew-translation-report.json TRANSLATION_NOTICE_HE.txt SOURCE-URL.txt SOURCE-SHA256SUMS SHA256SUMS)
+          unzip -tq dist/Colombia-1.0-Offline-Backup.zip
+      - name: Publish standard app-compatible release and verify downloaded assets
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists; refusing any overwrite"
+            exit 1
+          fi
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "Colombia 1.0 · optional food pack" --notes "Verified Colombian-market Open Food Facts products. Original nutrients, Spanish names, source IDs and units preserved; Hebrew machine translations not fully human-reviewed. Includes app-compatible dthpack, index, checksum, QA and full offline backup. Physical iPhone installation still needs testing."
+          gh release view "$TAG" --json isPrerelease --jq '.isPrerelease' | grep -qx false
+          mkdir -p published
+          gh release download "$TAG" --dir published
+          (cd published && sha256sum --check --strict SHA256SUMS)
+          cmp published/Colombia-OpenFoodFacts.dthpack dist/Colombia-OpenFoodFacts.dthpack
+          cmp published/pack-index.json dist/pack-index.json
+          unzip -tq published/Colombia-1.0-Offline-Backup.zip
+          echo "VERIFIED_PUBLISHED_RELEASE https://github.com/$GH_REPO/releases/tag/$TAG"
