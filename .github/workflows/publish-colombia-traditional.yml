@@ -99,3 +99,20 @@ jobs:
           cmp published/Colombia-OpenFoodFacts.dthpack dist/Colombia-OpenFoodFacts.dthpack
           cmp published/pack-index.json dist/pack-index.json
           unzip -tq published/Colombia-1.1-Offline-Backup.zip
+      - name: Verify the existing Spain package is also downloadable
+        continue-on-error: true
+        run: |
+          mkdir -p spain-check
+          gh release download spain-1.0 --dir spain-check
+          (cd spain-check && sha256sum --check --strict SHA256SUMS)
+          python - <<'PY'
+          import json,hashlib
+          from pathlib import Path
+          d=Path('spain-check')
+          index=json.loads((d/'pack-index.json').read_text())
+          assert index['status']=='verified' and index['region']=='ES'
+          pack=index['files'][0]
+          p=d/pack['file']
+          assert hashlib.sha256(p.read_bytes()).hexdigest()==pack['sha256_file']
+          print('SPAIN_DOWNLOAD_VERIFIED',pack['records'],p.stat().st_size)
+          PY
