@@ -78,4 +78,27 @@ jobs:
                   print('TCAC_PAGE',i+1,'HEADER',headers)
                   for j,l in matches:
                       print('TCAC_MATCH',i+1,j,l)
+          print('TCAC_PAGES',len(f),'TEXT_LENGTHS',[len(p.get_text()) for p in f][:100])
+          for i,p in enumerate(f):
+              t=p.get_text()
+              if i<5:print('TCAC_HEAD',i+1,repr(t[:600]))
+              # Limit excerpt to a selected food title and surrounding numeric cells.
+              if any(x in norm(t) for x in ['arepa de maiz','pandebono','pan de bono','bunuelo','empanada','platano','lulo']):
+                  for line in t.splitlines():
+                      if any(x in norm(line) for x in ['arepa de maiz','pandebono','pan de bono','bunuelo','empanada','platano','lulo']):
+                          print('TCAC_TEXT_MATCH',i+1,repr(line[:180]))
+          PY
+      - name: Audit additional ingredient and cooking-method references
+        run: |
+          python - <<'PY'
+          import sqlite3,struct,json
+          from pathlib import Path
+          raw=Path('core/International-Core.dthpack').read_bytes();n=struct.unpack('>I',raw[7:11])[0];db=sqlite3.connect(':memory:');db.deserialize(raw[11+n:])
+          q={'plantain':['plantain','toston'],'steak':['steak,','steak ','beef steak'],'salad':['lettuce, raw','lettuce, green leaf, raw','cucumber, with peel, raw','tomatoes, raw','lettuce and tomato salad','lettuce salad','salad, tossed'],'starch':['tapioca','cassava flour','cassava, raw'],'cheese':['cheese, fresh, queso fresco','queso fresco'],'oil':['oil, vegetable','oil, canola'],'egg':['egg, whole, raw','egg, whole, cooked, scrambled'],'milk':['milk, whole, 3.25','milk, whole'],'coffee_milk':['coffee, with','coffee with','coffee, regular, with','coffee, instant, with','coffee, prepared, with'],'sugar':['sugars, brown','sugars, granulated'],'butter':['butter, without salt']}
+          for group,terms in q.items():
+              found={}
+              for t in terms:
+                  rows=db.execute("SELECT id,source_id,name_en,kcal_100,protein_100,carbs_100,fat_100,fiber_100,sugar_100,serving_size,source_url FROM foods WHERE lower(name_en) LIKE ? ORDER BY length(name_en),name_en LIMIT 30",('%'+t+'%',)).fetchall()
+                  for r in rows:found[r[0]]=r
+              print('EXTRA_MATCH '+group+' '+json.dumps(list(found.values()),ensure_ascii=False))
           PY
