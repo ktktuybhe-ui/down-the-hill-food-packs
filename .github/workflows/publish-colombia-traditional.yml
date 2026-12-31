@@ -1,0 +1,101 @@
+name: Publish Colombia 1.1 with selected traditional dish references
+on:
+  workflow_run:
+    workflows: ['Build, verify and publish Colombia food pack']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download and verify the finished Colombia product pack
+        run: |
+          mkdir -p original dist
+          gh release download colombia-1.0 --dir original
+          (cd original && sha256sum --check --strict SHA256SUMS)
+      - name: Preserve product records and add seven documented reference dishes
+        run: |
+          python - <<'PY'
+          import hashlib,json,sqlite3,struct
+          from pathlib import Path
+          name='Colombia-OpenFoodFacts.dthpack'
+          root=Path('dist');orig=Path('original')
+          raw=(orig/name).read_bytes()
+          assert raw[:7]==b'DTHPK1\n'
+          n=struct.unpack('>I',raw[7:11])[0]
+          meta=json.loads(raw[11:11+n]);data=raw[11+n:]
+          assert meta['packID']=='travel.co' and meta['version']=='1.0'
+          assert hashlib.sha256(data).hexdigest()==meta['sha256']
+          db=sqlite3.connect(':memory:');db.deserialize(data)
+          assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+          original=db.execute('SELECT * FROM foods ORDER BY id').fetchall()
+          assert len(original)==meta['count']>=100
+          # Factual measured references only, not a reproduction of the publication's recipes, descriptions or tables.
+          # ICBF and Universidad Nacional de Colombia, 2017. All values are per 100g net preparation.
+          dishes=[["ajiaco-santafereno","Ajiaco santafereño","Bogotá chicken and potato soup","אחיאקו סנטפרניו, מרק עוף ותפוחי אדמה",15,69,6.4,9.1,0.8,2.2],["bandeja-paisa","Bandeja paisa","Paisa platter","בנדחה פאיסה, מנת בשר ושעועית",19,198,11.7,13,11,2.3],["lechona-tolimense","Lechona tolimense","Tolima stuffed roast pork","לצ׳ונה טולימנסה, חזיר ממולא",25,224,21.8,7.3,12,2.9],["tamal-tolimense","Tamal tolimense","Tolima tamal","טמאל טולימנסה",27,108,5.7,12.7,3.8,4],["viudo-de-bocachico","Viudo de bocachico","Bocachico fish stew","ויודו דה בוקאצ׳יקו, תבשיל דג",29,117,13.2,6.7,4.1,1.1],["arroz-atollado","Arroz atollado","Valle-style rice stew","ארוז אטויאדו, תבשיל אורז",31,109,10.1,7.5,4.3,1.7],["sancocho-valluno-gallina","Sancocho valluno de gallina","Valle-style hen soup","סנקוצ׳ו, מרק עוף",33,113,16.4,2.9,4,1.3]]
+          url='https://www.icbf.gov.co/system/files/caracterizacion-composicion-18-preparaciones-tradicionales-icbf1_0.pdf'
+          for slug,es,en,he,page,kcal,p,c,f,fiber in dishes:
+              fid='icbf2017:'+slug
+              source='ICBF-2017-TraditionalDishes'
+              label=he+' · ערך ייחוס למתכון'
+              search=' '.join([es,en,label,slug.replace('-',' ')])
+              flags=json.dumps(['traditional_recipe_reference','not_restaurant_specific','optional_sides_excluded','serving_weight_unspecified','carbohydrate_by_difference'])
+              db.execute('INSERT INTO foods VALUES ('+','.join(['?']*19)+')',(fid,source,str(page)+':'+slug,es,en,label,None,None,'g',kcal,p,c,f,None,fiber,None,search,flags,url+'#page='+str(page+1)))
+              db.execute('INSERT INTO food_fts(id,search_text) VALUES (?,?)',(fid,search))
+          db.commit()
+          assert original==db.execute("SELECT * FROM foods WHERE source!='ICBF-2017-TraditionalDishes' ORDER BY id").fetchall()
+          count=len(original)+len(dishes)
+          assert db.execute('SELECT count(*) FROM foods').fetchone()[0]==count
+          assert db.execute('SELECT count(*) FROM food_fts').fetchone()[0]==count
+          assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+          for query in ['Ajiaco','אחיאקו','Bandeja paisa','טמאל','Tolima','סנקוצ׳ו']:
+              assert db.execute('SELECT count(*) FROM food_fts WHERE food_fts MATCH ?',('"'+query+'"',)).fetchone()[0]>0
+          db.execute('VACUUM');data=db.serialize();db.close()
+          meta.update(version='1.1',count=count,title='Colombia · products and selected traditional dishes',sha256=hashlib.sha256(data).hexdigest(),supplementalSource='ICBF-2017-TraditionalDishes',supplementalReferenceCount=len(dishes))
+          h=json.dumps(meta,ensure_ascii=False,separators=(',',':')).encode()
+          assert len(h)<8192
+          pack=root/name;pack.write_bytes(b'DTHPK1\n'+struct.pack('>I',len(h))+h+data)
+          index=json.loads((orig/'pack-index.json').read_text())
+          index.update(release_tag='colombia-1.1',source_scope='unchanged OFF marketed products plus seven selected ICBF 2017 reference dishes; source separately identified')
+          index['files'][0].update(bytes=pack.stat().st_size,records=count,version='1.1',sha256_file=hashlib.sha256(pack.read_bytes()).hexdigest())
+          (root/'pack-index.json').write_text(json.dumps(index,ensure_ascii=False,indent=2)+'\n')
+          qa={'original_product_records':len(original),'traditional_reference_dishes':len(dishes),'total_records':count,'original_products_unchanged':True,'sqlite_integrity':'ok','fts_qa':'passed','physical_iphone_qa':'pending'}
+          (root/'qa-report.json').write_text(json.dumps(qa,ensure_ascii=False,indent=2)+'\n')
+          print('COLOMBIA_11_QA',qa)
+          PY
+          cp original/hebrew-translation-report.json original/TRANSLATION_NOTICE_HE.txt original/ATTRIBUTION.md original/SOURCE-URL.txt original/SOURCE-SHA256SUMS dist/
+          cat > dist/TRADITIONAL_REFERENCES_HE.txt <<'EOF'
+          המוצרים מ-Open Food Facts נשמרו ללא שינוי (ODbL 1.0). שבע מנות מסורתיות נוספו כנתוני ייחוס תזונתיים עובדתיים (לא קלוריות מדודות של המסעדה שלך) מתוך מחקר ICBF והאוניברסיטה הלאומית של קולומביה משנת 2017. מצוין קישור לעמוד המקור בכל רשומה; לא הועתקו טקסטי מתכונים, תמונות או טבלאות המקור. הנתונים מתייחסים ל-100 גרם מההכנה שנבדקה, ללא תוספות אופציונליות. משקל מנה אינו ידוע; יש להזין את הכמות בפועל. ערכי הסוכר לא נמסרו. ערכי הפחמימות הם לפי שיטת ההפרש של המקור.
+          Source: Instituto Colombiano de Bienestar Familiar and Universidad Nacional de Colombia, Caracterización y composición nutricional de 18 preparaciones tradicionales en la población colombiana, 2017, selected factual values on pages 15, 19, 25, 27, 29, 31, 33. ISBN 978-958-623-189-3.
+          https://www.icbf.gov.co/system/files/caracterizacion-composicion-18-preparaciones-tradicionales-icbf1_0.pdf
+          EOF
+          (cd dist && sha256sum Colombia-OpenFoodFacts.dthpack pack-index.json qa-report.json ATTRIBUTION.md hebrew-translation-report.json TRANSLATION_NOTICE_HE.txt TRADITIONAL_REFERENCES_HE.txt SOURCE-URL.txt SOURCE-SHA256SUMS > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
+          (cd dist && zip -q -9 Colombia-1.1-Offline-Backup.zip Colombia-OpenFoodFacts.dthpack pack-index.json qa-report.json ATTRIBUTION.md hebrew-translation-report.json TRANSLATION_NOTICE_HE.txt TRADITIONAL_REFERENCES_HE.txt SOURCE-URL.txt SOURCE-SHA256SUMS SHA256SUMS)
+          unzip -tq dist/Colombia-1.1-Offline-Backup.zip
+      - name: Publish and re-download all production assets for verification
+        run: |
+          set -euo pipefail
+          if gh release view colombia-1.1 >/dev/null 2>&1; then
+            echo 'Existing release is immutable; do not overwrite'
+            exit 1
+          fi
+          gh release create colombia-1.1 dist/* --title 'Colombia 1.1 · local products and traditional dishes' --notes 'All original Colombia 1.0 OFF products unchanged, with seven additional documented traditional dish reference values from ICBF/UN Colombia 2017. Hebrew names are machine-translated for products; dish names are curated. Actual restaurant nutrition and serving size vary. Includes source attribution, SHA256, QA and offline backup.'
+          gh release view colombia-1.1 --json isPrerelease --jq '.isPrerelease' | grep -qx false
+          mkdir published
+          gh release download colombia-1.1 --dir published
+          (cd published && sha256sum --check --strict SHA256SUMS)
+          cmp published/Colombia-OpenFoodFacts.dthpack dist/Colombia-OpenFoodFacts.dthpack
+          cmp published/pack-index.json dist/pack-index.json
+          unzip -tq published/Colombia-1.1-Offline-Backup.zip
