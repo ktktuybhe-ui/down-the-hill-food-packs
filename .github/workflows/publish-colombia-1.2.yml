@@ -1,0 +1,183 @@
+name: Publish verified Colombia 1.2 travel food references
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-colombia-1.2.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify original source packs
+        run: |
+          mkdir original core dist
+          gh release download colombia-1.1 --dir original
+          gh release download international-core-1.0 --dir core
+          (cd original && sha256sum --check --strict SHA256SUMS)
+          (cd core && sha256sum --check --strict SHA256SUMS)
+      - name: Build Colombia 1.2 and run 300 multilingual tests
+        run: |
+          python - <<'PY'
+          import hashlib,json,sqlite3,struct,re,unicodedata,shutil
+          from pathlib import Path
+          name='Colombia-OpenFoodFacts.dthpack'
+          root=Path('dist'); orig=Path('original')
+          def digest(b): return hashlib.sha256(b).hexdigest()
+          def unpack(p):
+              raw=p.read_bytes()
+              assert raw[:7]==b'DTHPK1\n'
+              n=struct.unpack('>I',raw[7:11])[0]
+              m=json.loads(raw[11:11+n]); data=raw[11+n:]
+              assert digest(data)==m['sha256']
+              d=sqlite3.connect(':memory:');d.deserialize(data);d.row_factory=sqlite3.Row
+              assert d.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+              return m,d
+          meta,db=unpack(orig/name)
+          _,core=unpack(Path('core/International-Core.dthpack'))
+          assert meta['packID']=='travel.co' and meta['version']=='1.1' and meta['count']==1980
+          assert digest((orig/name).read_bytes())=='0ceb694a311327f7db019a5d048d55cd7ffd819d588802ba205fa6b66e1e80d1'
+          original={r['id']:dict(r) for r in db.execute('SELECT * FROM foods')}
+          assert len(original)==1980
+          fields=['kcal_100','protein_100','carbs_100','fat_100','sugar_100','fiber_100']
+          srcs=[]
+          def row(fid):
+              d=core if fid.startswith('usda:') else db
+              r=d.execute('SELECT * FROM foods WHERE id=?',(fid,)).fetchone()
+              assert r is not None, 'Missing source '+fid
+              assert r['base_unit']=='g', (fid,r['base_unit'])
+              return dict(r)
+          def ref(r):
+              return {k:r[k] for k in ['id','source','source_id','name_en','name_de','brand','source_url']+fields}
+          def normalize(s):
+              return ''.join(c for c in unicodedata.normalize('NFD',s) if not unicodedata.combining(c))
+          spec=json.loads("[[\"arepa\",\"ארפה\",\"Corn cake\",\"Arepa\",\"tcac\",[\"A004\",163,3.3,35,0.9,0.9],\"Corn arepa reference\",\"ארפה תירס corn arepa\"],[\"arepa-cheese\",\"ארפה עם גבינה\",\"Cheese arepa\",\"Arepa con queso\",\"tcac\",[\"A007\",211,4.8,29,8.4,null],\"Cheese arepa reference\",\"ארפה גבינה\"],[\"scrambled-eggs\",\"ביצים מקושקשות\",\"Scrambled eggs\",\"Huevos revueltos\",\"usda\",\"172187\",\"\",\"מקושקשת scrambled egg\"],[\"huevos-pericos\",\"ביצים עם עגבנייה ובצל\",\"Colombian scrambled eggs\",\"Huevos pericos\",\"recipe\",[[\"usda:2707200\",78],[\"usda:2709719\",15],[\"usda:170000\",7]],\"Sample of cooked egg with oil, tomato and onion; weights of ready ingredients\",\"פריקוס ביצים מקושקשות עם עגבניה ובצל\"],[\"omelette\",\"חביתה\",\"Omelette\",\"Tortilla de huevo\",\"usda\",\"172185\",\"\",\"אומלט omelet tortilla\"],[\"empanada\",\"אמפנדה\",\"Empanada\",\"Empanada\",\"usda\",\"167660\",\"Beef empanada example\",\"אמפנדה בשר empanadas\"],[\"bunuelo\",\"בוניואלו\",\"Cheese fritter\",\"Buñuelo\",\"estimate\",[410,10,45,21],\"Midpoint of published approximate range for a 50g Colombian buñuelo: 190–220 kcal, 4–6g protein, 20–25g carbohydrate, 9–12g fat; doubled to per 100g\",\"בונואלו בוניוולו bunuelo buñuelos\"],[\"pandebono\",\"לחם גבינה\",\"Cheese bread\",\"Pandebono\",\"tcac\",[\"A070\",357,15.8,50.7,10.1,null],\"Colombian cheese bread reference\",\"פנדבונו pan de bono\"],[\"bread\",\"לחם\",\"Bread\",\"Pan\",\"usda\",\"2707598\",\"White bread example\",\"לחם לבן pan blanco white bread\"],[\"queso-campesino\",\"גבינה כפרית\",\"Fresh cheese\",\"Queso campesino\",\"off\",\"7702129015219\",\"Colombian marketed fresh cheese example\",\"קסו קמפסינו גבינה טרייה queso fresco\"],[\"ajiaco\",\"אחיאקו\",\"Chicken potato soup\",\"Ajiaco\",\"existing\",\"icbf2017:ajiaco-santafereno\",\"\",\"מרק עוף ותפוחי אדמה ajiaco santafereño\"],[\"sancocho\",\"סנקוצ'ו\",\"Chicken stew\",\"Sancocho\",\"existing\",\"icbf2017:sancocho-valluno-gallina\",\"\",\"סנקוצ׳ו מרק עוף soup gallina\"],[\"bandeja-paisa\",\"בנדחה פאיסה\",\"Paisa platter\",\"Bandeja paisa\",\"existing\",\"icbf2017:bandeja-paisa\",\"\",\"בנדחה פאיסה\"],[\"tamal\",\"טמאל\",\"Tolima tamale\",\"Tamal tolimense\",\"existing\",\"icbf2017:tamal-tolimense\",\"\",\"טמאלס tamal tamale\"],[\"lechona\",\"לצ'ונה\",\"Stuffed roast pork\",\"Lechona\",\"existing\",\"icbf2017:lechona-tolimense\",\"\",\"לצ׳ונה חזיר ממולא lechona tolimense\"],[\"viudo\",\"תבשיל דג\",\"Fish stew\",\"Viudo de bocachico\",\"existing\",\"icbf2017:viudo-de-bocachico\",\"\",\"ויודו מרק דגים\"],[\"arroz-atollado\",\"תבשיל אורז\",\"Colombian rice stew\",\"Arroz atollado\",\"existing\",\"icbf2017:arroz-atollado\",\"\",\"ארוז אטויאדו\"],[\"grilled-chicken\",\"עוף בגריל\",\"Grilled chicken\",\"Pollo a la parrilla\",\"usda\",\"2705968\",\"Grilled breast, skin not eaten, reference\",\"עוף על האש\"],[\"roast-chicken\",\"עוף צלוי\",\"Roast chicken\",\"Pollo asado\",\"usda\",\"171054\",\"Roast meat only reference\",\"עוף בתנור roasted chicken\"],[\"chicken-breast\",\"חזה עוף\",\"Chicken breast\",\"Pechuga de pollo\",\"usda\",\"171477\",\"Roasted chicken breast reference\",\"פילה עוף\"],[\"steak\",\"סטייק בקר\",\"Beef steak\",\"Bistec\",\"usda\",\"2705824\",\"Generic cooked steak reference\",\"סטייק steak\"],[\"grilled-beef\",\"בשר בגריל\",\"Grilled beef\",\"Carne asada\",\"tcac\",[\"F104\",175,33.2,0.4,4.5,null],\"Grilled churrasco reference\",\"בקר על האש churrasco\"],[\"fried-fish\",\"דג מטוגן\",\"Fried fish\",\"Pescado frito\",\"usda\",\"2706322\",\"Fried tilapia example\",\"אמנון מטוגן tilapia\"],[\"pork-ribs\",\"צלעות חזיר\",\"Pork ribs\",\"Costillas de cerdo\",\"usda\",\"169178\",\"Roasted spareribs reference\",\"ספייריבס spare ribs\"],[\"chicharron\",\"צ'יצ'רון\",\"Crispy pork belly\",\"Chicharrón\",\"usda\",\"2705901\",\"Pork belly proxy, crispness and fat loss vary\",\"צ׳יצ׳רון ציצרון chicharron pork belly\"],[\"chorizo\",\"נקניקייה\",\"Sausage\",\"Chorizo\",\"usda\",\"746781\",\"Pan-fried chorizo reference\",\"צוריסו צ׳וריסו נקניקיה\"],[\"white-rice\",\"אורז לבן\",\"White rice\",\"Arroz blanco\",\"usda\",\"2708408\",\"Cooked without added fat\",\"אורז מבושל\"],[\"coconut-rice\",\"אורז עם קוקוס\",\"Coconut rice\",\"Arroz con coco\",\"usda\",\"2709032\",\"Rice with coconut milk reference\",\"אורז קוקוס\"],[\"beans\",\"שעועית\",\"Beans\",\"Frijoles\",\"usda\",\"175194\",\"Boiled red kidney beans example\",\"שעועית אדומה fríjoles red beans\"],[\"lentils\",\"עדשים\",\"Lentils\",\"Lentejas\",\"usda\",\"172421\",\"Boiled lentils reference\",\"עדשים מבושלות\"],[\"fried-ripe-plantain\",\"בננה מטוגנת\",\"Fried ripe plantain\",\"Plátano maduro frito\",\"tcac\",[\"B090\",312,1.2,52.6,10.2,2.5],\"Fried ripe plantain reference\",\"פלנטיין בננת בישול platano maduro frito\"],[\"patacon\",\"פטקון\",\"Fried green plantain\",\"Patacón\",\"tcac\",[\"B093\",353,1.6,41.8,19.2,3.5],\"Fried green plantain reference\",\"פטאקון patacon patacones tostones\"],[\"cassava\",\"קסאווה\",\"Cassava\",\"Yuca\",\"usda\",\"2709564\",\"Cooked cassava reference\",\"יוקה מניהוט yucca\"],[\"potato\",\"תפוח אדמה\",\"Potato\",\"Papa\",\"usda\",\"170440\",\"Boiled peeled potato reference\",\"תפוחי אדמה papas\"],[\"avocado\",\"אבוקדו\",\"Avocado\",\"Aguacate\",\"usda\",\"171705\",\"\",\"אבוקדו טרי\"],[\"salad\",\"סלט ירקות\",\"Vegetable salad\",\"Ensalada\",\"recipe\",[[\"usda:169249\",40],[\"usda:168409\",30],[\"usda:2709719\",30]],\"Sample salad of lettuce, cucumber and tomato without dressing\",\"סלט salad ensalada de verduras\"],[\"corn\",\"תירס\",\"Corn on the cob\",\"Mazorca\",\"usda\",\"169999\",\"Boiled edible kernels reference\",\"קלח תירס maíz maiz\"],[\"mango\",\"מנגו\",\"Mango\",\"Mango\",\"usda\",\"169910\",\"\",\"מנגו טרי\"],[\"papaya\",\"פפאיה\",\"Papaya\",\"Papaya\",\"usda\",\"169926\",\"\",\"פאפאיה\"],[\"pineapple\",\"אננס\",\"Pineapple\",\"Piña\",\"usda\",\"169124\",\"\",\"pina\"],[\"banana\",\"בננה\",\"Banana\",\"Banano\",\"usda\",\"173944\",\"\",\"banana\"],[\"passion-fruit\",\"פסיפלורה\",\"Passion fruit\",\"Maracuyá\",\"usda\",\"169108\",\"Purple passion fruit raw reference\",\"maracuya passionfruit\"],[\"guava\",\"גויאבה\",\"Guava\",\"Guayaba\",\"usda\",\"173044\",\"\",\"גואיבה\"],[\"lulo\",\"לולו\",\"Naranjilla\",\"Lulo\",\"usda\",\"167790\",\"Frozen unsweetened lulo pulp reference\",\"lulo pulp pulpa de lulo\"],[\"black-coffee\",\"קפה שחור\",\"Black coffee\",\"Tinto\",\"usda\",\"2710375\",\"Brewed coffee without added sugar or milk\",\"קפה cafe negro café negro\"],[\"coffee-milk\",\"קפה עם חלב\",\"Coffee with milk\",\"Café con leche\",\"recipe\",[[\"usda:2710375\",50],[\"usda:171265\",50]],\"Sample half brewed coffee and half whole milk by weight, no sugar\",\"קפה בחלב cafe con leche\"],[\"hot-chocolate\",\"שוקו\",\"Hot chocolate\",\"Chocolate caliente\",\"usda\",\"2705473\",\"Hot cocoa with milk reference\",\"שוקולד חם cocoa\"],[\"fresh-juice\",\"מיץ טבעי\",\"Fresh juice\",\"Jugo natural\",\"usda\",\"169098\",\"Fresh orange juice example, no added sugar\",\"מיץ תפוזים jugo de naranja orange juice\"],[\"aguapanela\",\"משקה קנה סוכר\",\"Cane sugar drink\",\"Aguapanela\",\"recipe\",[[\"off:7709020159936\",10],[\"water\",90]],\"Sample of 10g panela dissolved in 90g water; dilution varies\",\"אגואפנלה agua de panela\"],[\"rice-pudding\",\"אורז בחלב\",\"Rice pudding\",\"Arroz con leche\",\"usda\",\"168063\",\"Latino rice pudding reference\",\"פודינג אורז\"]]")
+          assert len(spec)==50
+          expected={}
+          for slug,he,en,es,kind,val,note,aliases in spec:
+              fid='co-travel:'+slug
+              terms=[he,en,es,aliases]
+              if kind=='existing':
+                  r=row(val); fid=val; source=r['source']; vals=[r[k] for k in fields]
+                  details=[ref(r)]; url=r['source_url']; sid=r['source_id']
+                  search=' '.join([r['search_text']]+terms+[normalize(es),normalize(aliases)])
+                  db.execute('UPDATE foods SET search_text=? WHERE id=?',(search,fid))
+                  method='Existing ICBF 2017 reference; aliases only'
+              else:
+                  serving=None; brand=None; details=[]
+                  if kind in ('usda','off'):
+                      r=row(kind+':'+val); vals=[r[k] for k in fields]; source=r['source']; sid=r['source_id']; url=r['source_url']; details=[ref(r)]
+                      if kind=='off': brand=r['brand']
+                      method='Exact source nutrition; reference preparation or product, not a measured restaurant serving'
+                  elif kind=='tcac':
+                      code,kcal,p,c,f,fiber=val
+                      vals=[kcal,p,c,f,None,fiber];source='ICBF-TCAC-reference';sid=code
+                      url='https://nutricioncalc.com/alimento/'+code
+                      details=[{'code':code,'url':url,'official_table':'https://www.icbf.gov.co/system/files/tcac_web.pdf','values_per_100g':dict(zip(fields,vals))}]
+                      method='Selected Colombian composition table facts via individual TCAC mirror; missing values left unknown'
+                  elif kind=='recipe':
+                      assert sum(w for _,w in val)==100
+                      components=[]
+                      for key,weight in val:
+                          if key=='water': rr={k:0 for k in fields}; rr.update(id='water',name_en='Water')
+                          else: rr=row(key)
+                          components.append((rr,weight))
+                          details.append({'ingredient':ref(rr) if key!='water' else rr,'grams':weight})
+                      vals=[round(sum(rr[k]*w/100 for rr,w in components),3) if all(rr[k] is not None for rr,w in components) else None for k in fields]
+                      source='DTH-recipe-estimate';sid=slug;url=next(rr['source_url'] for rr,w in components if rr['id']!='water')
+                      method='Illustrative recipe estimate from documented ingredient values weighted by edible prepared mass'
+                  elif kind=='estimate':
+                      vals=val+[None,None];source='DTH-published-range-estimate';sid=slug;serving=50
+                      url='https://www.elespectador.com/salud/desde-septiembre-se-siente-la-dieta-de-diciembre-recomendaciones-de-un-nutricionista/'
+                      details=[{'url':url,'published_approximate_50g_range':{'kcal':[190,220],'protein_g':[4,6],'carbs_g':[20,25],'fat_g':[9,12]}}]
+                      method='Published approximate serving range midpoint scaled to 100g'
+                  else: raise ValueError(kind)
+                  assert all(x is not None and 0<=x<=1000 for x in vals[:4]),(slug,vals)
+                  assert all(x is None or 0<=x<=100 for x in vals[1:]),(slug,vals)
+                  # Explicitly distinguish the few recipe/food proxies in user-visible labels.
+                  suffix=' · אומדן מתכון' if kind in ('recipe','estimate') else (' · ערך ייחוס' if note else '')
+                  qualifier={'empanada':' (בשר)','queso-campesino':' (דוגמת מוצר)','grilled-chicken':' (חזה)','roast-chicken':' (ללא עור)','chicken-breast':' (צלוי)','fried-fish':' (אמנון)','chicharron':' (אומדן בטן חזיר)','beans':' (אדומה מבושלת)','potato':' (מבושל)','salad':' (ללא רוטב)','lulo':' (ציפת פרי)','fresh-juice':' (תפוזים)','coffee-milk':' (ללא סוכר)','black-coffee':' (ללא סוכר)','white-rice':' (מבושל)'}.get(slug,'')
+                  label=he+qualifier+suffix
+                  search=' '.join(terms+[normalize(es),normalize(aliases),label])
+                  flags=['curated_colombia_travel_50','per_100g','not_restaurant_specific',kind+'_reference']
+                  if kind in ('recipe','estimate') or slug=='chicharron': flags+=['estimated']
+                  if kind=='tcac': flags+=['tcac_mirror']
+                  db.execute('INSERT INTO foods VALUES ('+','.join(['?']*19)+')',(fid,source,str(sid),es,en,label,brand,None,'g',*vals,serving,search,json.dumps(flags),url))
+              expected[fid]=(he,en,es)
+              srcs.append({'id':fid,'he':he,'en':en,'es':es,'aliases':aliases,'method':method,'source':source,'source_id':sid,'source_url':url,'preparation_note':note,'references':details,'nutrients_per_100g':dict(zip(fields,vals))})
+          db.execute('DELETE FROM food_fts')
+          db.execute('INSERT INTO food_fts(id,search_text) SELECT id,search_text FROM foods')
+          db.commit()
+          assert len(expected)==50
+          newrows={r['id']:dict(r) for r in db.execute('SELECT * FROM foods')}
+          assert len(newrows)==2023
+          changed=[]
+          for fid,old in original.items():
+              current=newrows[fid]
+              diffs=[k for k in old if old[k]!=current[k]]
+              if diffs: assert diffs==['search_text'] and fid in expected; changed.append(fid)
+          assert len(changed)==7
+          assert db.execute('SELECT count(*) FROM food_fts').fetchone()[0]==2023
+          assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+          tests=[]
+          for fid,terms in expected.items():
+              for lang,term in zip(['he','en','es'],terms):
+                  q='"'+term.replace('"','""')+'"'
+                  assert db.execute('SELECT count(*) FROM food_fts WHERE food_fts MATCH ? AND id=?',(q,fid)).fetchone()[0]==1,(fid,lang,term)
+                  words=re.findall(r'[^\W_]+',term,flags=re.UNICODE)
+                  assert words
+                  q2=' AND '.join('"'+w+'"*' for w in words)
+                  assert db.execute('SELECT count(*) FROM food_fts WHERE food_fts MATCH ? AND id=?',(q2,fid)).fetchone()[0]==1,(fid,lang,q2)
+                  tests.append({'id':fid,'language':lang,'query':term,'phrase_match':True,'token_prefix_match':True})
+          db.execute('VACUUM'); data=db.serialize();db.close()
+          meta.update(version='1.2',count=2023,title='Colombia · local products and 50 travel food references',sha256=digest(data),supplementalSource='ICBF-2017-TraditionalDishes',supplementalReferenceCount=7,curatedTravelReferenceCount=50)
+          h=json.dumps(meta,ensure_ascii=False,separators=(',',':')).encode()
+          assert len(h)<8192
+          pack=root/name
+          pack.write_bytes(b'DTHPK1\n'+struct.pack('>I',len(h))+h+data)
+          index=json.loads((orig/'pack-index.json').read_text())
+          assert index['region']=='CO' and index['status']=='verified'
+          index.update(release_tag='colombia-1.2',source_scope='All Colombia 1.1 records, 43 additional curated travel food references; seven existing traditional dishes have additional search aliases.')
+          index['files'][0].update(bytes=pack.stat().st_size,records=2023,version='1.2',sha256_file=digest(pack.read_bytes()))
+          def writejson(path,obj): path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+'\n')
+          writejson(root/'pack-index.json',index)
+          qa={'original_records_preserved':1980,'original_nutrition_and_non_search_fields_unchanged':True,'original_rows_with_aliases_added':len(changed),'new_records':43,'curated_foods':50,'total_records':2023,'sqlite_integrity':'ok','fts_rows':2023,'phrase_tests_passed':len(tests),'token_prefix_tests_passed':len(tests),'physical_iphone_qa':'pending','pack_sha256':digest(pack.read_bytes()),'tests':tests}
+          writejson(root/'qa-report.json',qa)
+          writejson(root/'TRAVEL_50_SOURCES.json',{'scope':'Selected travel foods; nutrition per 100g edible preparation. Reference preparations differ from restaurant recipes; unknown sugar/fiber left null. Spanish searchable label stored in name_de for existing schema compatibility.','base_releases':['colombia-1.1','international-core-1.0'],'foods':srcs})
+          for f in ['hebrew-translation-report.json','TRANSLATION_NOTICE_HE.txt','ATTRIBUTION.md','TRADITIONAL_REFERENCES_HE.txt','SOURCE-URL.txt','SOURCE-SHA256SUMS']:
+              shutil.copy2(orig/f,root/f)
+          with (root/'ATTRIBUTION.md').open('a') as f:
+              f.write('\n\n## Colombia 1.2 curated travel references\nOriginal Open Food Facts database and its ODbL attribution retained. Seven original traditional ICBF 2017 records retain their original source credit and nutrition; only search aliases changed. USDA FoodData Central source facts (public domain / CC0, https://fdc.nal.usda.gov/) copied from verified International Core 1.0. Selected factual Colombian TCAC values via NutricionCalc individual food pages and original ICBF table URL; selected published buñuelo range and transparent ingredient-weight recipe estimates also credited individually. See TRAVEL_50_SOURCES.json. No source recipes or images reproduced. Data refers to a sample preparation, not measured restaurant food. Unknown optional values remain null.\n')
+          print('COLOMBIA_12_QA',json.dumps({k:v for k,v in qa.items() if k!='tests'}))
+          for s in srcs: print('CURATED',s['id'],s['source_id'],s['nutrients_per_100g'])
+          m,check=unpack(pack);assert m['version']=='1.2' and m['count']==2023;check.close()
+          
+          PY
+          (cd dist && sha256sum Colombia-OpenFoodFacts.dthpack pack-index.json qa-report.json ATTRIBUTION.md hebrew-translation-report.json TRANSLATION_NOTICE_HE.txt TRADITIONAL_REFERENCES_HE.txt SOURCE-URL.txt SOURCE-SHA256SUMS TRAVEL_50_SOURCES.json > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
+          (cd dist && zip -q -9 Colombia-1.2-Offline-Backup.zip *)
+          unzip -tq dist/Colombia-1.2-Offline-Backup.zip
+      - name: Publish standard release then independently re-download and check
+        run: |
+          set -euo pipefail
+          if gh release view colombia-1.2 >/dev/null 2>&1; then
+            echo "Release already exists; checking published bytes without overwriting"
+          else
+            gh release create colombia-1.2 dist/* --target "$GITHUB_SHA" --title "Colombia 1.2 · 50 travel foods + local products" --notes "Preserves all 1,980 Colombia 1.1 records; adds 43 prepared-food references and expands aliases on seven traditional foods. 50 curated food names searchable in Spanish, Hebrew and English. Includes source and recipe estimate details, 300 search checks, verified SHA256 and offline backup. Actual restaurant preparations vary."
+          fi
+          gh release view colombia-1.2 --json isPrerelease,isDraft --jq '(.isPrerelease == false and .isDraft == false)' | grep -qx true
+          mkdir published
+          gh release download colombia-1.2 --dir published
+          (cd published && sha256sum --check --strict SHA256SUMS)
+          cmp published/Colombia-OpenFoodFacts.dthpack dist/Colombia-OpenFoodFacts.dthpack
+          cmp published/pack-index.json dist/pack-index.json
+          unzip -tq published/Colombia-1.2-Offline-Backup.zip
+          echo COLOMBIA_12_SERVER_DOWNLOAD_VERIFIED
