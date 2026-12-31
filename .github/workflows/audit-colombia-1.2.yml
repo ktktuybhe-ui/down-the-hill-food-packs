@@ -1,0 +1,60 @@
+name: Audit 50 Colombia travel foods against documented sources
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/audit-colombia-1.2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download and validate original Colombia and USDA core packs
+        run: |
+          mkdir -p core co
+          gh release download international-core-1.0 --dir core
+          gh release download colombia-1.1 --dir co
+          (cd core && sha256sum --check --strict SHA256SUMS)
+          (cd co && sha256sum --check --strict SHA256SUMS)
+      - name: Locate source food records and preparation matches
+        run: |
+          python - <<'PY'
+          import sqlite3,hashlib,json,struct
+          from pathlib import Path
+          def db(p):
+            raw=Path(p).read_bytes();assert raw[:7]==b'DTHPK1\n'
+            n=struct.unpack('>I',raw[7:11])[0];m=json.loads(raw[11:11+n]);b=raw[11+n:]
+            assert hashlib.sha256(b).hexdigest()==m['sha256']
+            d=sqlite3.connect(':memory:');d.deserialize(b);assert d.execute('PRAGMA integrity_check').fetchone()[0]=='ok';return d
+          u=db('core/International-Core.dthpack')
+          c=db('co/Colombia-OpenFoodFacts.dthpack')
+          queries={"arepa":["arepa","cornmeal cake","corn bread","corn tortilla"],"arepa_cheese":["arepa","cheese bread","cornbread, cheese"],"eggs_scrambled":["egg, scrambled","eggs, scrambled","scrambled egg"],"eggs_pericos":["egg, scrambled, with","egg omelet or scrambled egg with tomato","egg, scrambled, with tomato","tomatoes, raw","onions, raw"],"omelet":["omelet","omelette"],"empanada":["empanada"],"bunuelo":["bunuelo","buñuelo","cheese fritter","fritter"],"pandebono":["pandebono","pande bono","pan de bono","cheese bread","cheese roll"],"bread":["bread, white","white bread","bread, french"],"fresh_cheese":["queso fresco","cheese, fresh","cheese, queso"],"grilled_chicken":["chicken, grilled","chicken breast, grilled","chicken, broilers or fryers, breast, meat only, cooked, grilled"],"roast_chicken":["chicken, roasted","chicken, broilers or fryers, meat only, cooked, roasted"],"chicken_breast":["chicken, breast, cooked","chicken, broilers or fryers, breast, meat only, cooked"],"steak":["beef, steak, grilled","beef steak, grilled","beef, top sirloin steak"],"carne_asada":["carne asada","beef, grilled","beef, flank, steak"],"fried_fish":["fish, fried","fish, tilapia, cooked","tilapia, fried"],"pork_ribs":["pork, ribs","pork, fresh, spareribs"],"chicharron":["chicharron","chicharrón","pork rinds","pork, belly","pork skin"],"chorizo":["chorizo","sausage, pork, cooked"],"rice_white":["rice, white, cooked","rice, white, long-grain, regular, cooked","rice, white, not further specified"],"rice_coconut":["rice, coconut","coconut rice","coconut milk, canned","coconut milk"],"beans":["beans, pinto, cooked","beans, kidney, red, mature seeds, cooked","beans, red, cooked"],"lentils":["lentils, cooked","lentils, mature seeds, cooked"],"fried_ripe_plantain":["plantain, ripe, fried","plantains, fried","plantain, fried"],"patacon":["plantain, green, fried","tostones","patacon","plantains, fried"],"yuca":["cassava, cooked","cassava, boiled","cassava, raw","yuca"],"potato":["potatoes, boiled","potato, boiled","potatoes, flesh and skin, boiled"],"avocado":["avocados, raw","avocado, raw"],"salad":["salad, vegetable","salad, garden","salad, lettuce","salad, tossed"],"corn":["corn, sweet, yellow, cooked","corn, sweet, white, cooked","corn on the cob"],"mango":["mangos, raw","mango, raw"],"papaya":["papayas, raw","papaya, raw"],"pineapple":["pineapple, raw"],"banana":["bananas, raw","banana, raw"],"passionfruit":["passion-fruit","passion fruit"],"guava":["guavas, common, raw","guava, raw"],"lulo":["lulo","naranjilla"],"coffee_black":["coffee, brewed","coffee, black","coffee, prepared"],"coffee_milk":["coffee, with milk","coffee with milk","coffee, brewed","milk, whole"],"hot_chocolate":["hot chocolate","cocoa, hot","chocolate beverage"],"juice":["orange juice, raw","juice, orange, fresh","fruit juice"],"aguapanela":["aguapanela","panela","cane sugar","sugars, brown"],"rice_pudding":["rice pudding","pudding, rice","rice, pudding"]}
+          col='id,source_id,name_en,kcal_100,protein_100,carbs_100,fat_100,fiber_100,sugar_100,serving_size,source_url'
+          for group,terms in queries.items():
+              found={}
+              for term in terms:
+                  rows=u.execute('SELECT '+col+' FROM foods WHERE lower(name_en) LIKE ? ORDER BY length(name_en),name_en LIMIT 12',('%'+term.lower()+'%',)).fetchall()
+                  for r in rows:found[r[0]]=r
+              print('CORE_MATCH '+group+' '+json.dumps(list(found.values()),ensure_ascii=False),flush=True)
+          for term in ['arepa','pandebono','buñuelo','empanada','lulo','naranjilla','panela','patacón','arroz con coco','chicharrón','queso campesino','aguapanela','arroz con leche','tostones']:
+              rows=c.execute('SELECT id,source_id,name_de,name_en,kcal_100,protein_100,carbs_100,fat_100,fiber_100,sugar_100,serving_size,source_url FROM foods WHERE lower(name_de) LIKE ? ORDER BY length(name_de) LIMIT 12',('%'+term.lower()+'%',)).fetchall()
+              print('CO_MATCH '+term+' '+json.dumps(rows,ensure_ascii=False),flush=True)
+          PY
+      - name: Locate official TCAC reference rows if public PDF is available
+        continue-on-error: true
+        run: |
+          if curl -fL --max-time 60 --retry 1 -o /tmp/tcac.pdf https://www.icbf.gov.co/system/files/tcac_web.pdf && file /tmp/tcac.pdf | grep -q 'PDF'; then
+            pdftotext -layout /tmp/tcac.pdf /tmp/tcac.txt
+            grep -i -E '^ *[A-Z][0-9]{3,4}.*(arepa|pandebono|pan de bono|buñuelo|empanada|lulo|panela|patacón|arroz con coco|chicharrón|queso campesino|aguapanela|arroz con leche)' /tmp/tcac.txt | head -70
+          else
+            echo 'Official TCAC PDF was not retrievable; do not infer missing values.'
+          fi
