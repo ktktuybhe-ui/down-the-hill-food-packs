@@ -102,3 +102,32 @@ jobs:
                   for r in rows:found[r[0]]=r
               print('EXTRA_MATCH '+group+' '+json.dumps(list(found.values()),ensure_ascii=False))
           PY
+      - name: OCR selected nutrition facts from scanned TCAC pages
+        run: |
+          if ! command -v tesseract >/dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y tesseract-ocr tesseract-ocr-spa
+          fi
+          python - <<'PY'
+          import pymupdf,subprocess,concurrent.futures,re,unicodedata,os
+          os.environ['OMP_THREAD_LIMIT']='1'
+          path='/tmp/tcac.pdf'
+          norm=lambda s: ''.join(c for c in unicodedata.normalize('NFD',s.lower()) if unicodedata.category(c)!='Mn')
+          targeted=['arepa','pandebono','pan de bono','pan de bu','bunuelo','empanada','lulo','panela','patacon','arroz con coco','chicharron','queso campesino','agua panela','aguapanela','arroz con leche','platano maduro','platano verde','huevo revuelto','pericos']
+          def inspect(i):
+              f=pymupdf.open(path);p=f[i];pix=p.get_pixmap(dpi=145,colorspace=pymupdf.csGRAY);data=pix.tobytes('png');f.close()
+              res=subprocess.run(['tesseract','stdin','stdout','-l','spa','--psm','6'],input=data,capture_output=True,timeout=35)
+              if res.returncode: return (i,[])
+              lines=res.stdout.decode(errors='replace').splitlines()
+              hits=[]
+              for j,l in enumerate(lines):
+                  if any(term in norm(l) for term in targeted):
+                      hits.append((j,l))
+              return i,hits
+          total=len(pymupdf.open(path))
+          # Extraction only: report matching short factual lines, not full pages or source prose.
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+              for i,hits in ex.map(inspect,range(total)):
+                  if hits:
+                      print('TCAC_OCR_PAGE',i+1,repr(hits),flush=True)
+          PY
